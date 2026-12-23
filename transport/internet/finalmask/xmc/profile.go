@@ -186,8 +186,9 @@ func propertyListFromYggdrasil(properties []yggdrasilProperty) loginProperties {
 
 // writeLoginFinished writes the Login Finished packet. From 26.2 on the packet
 // also carries the connection session id, which the client only uses for its
-// own telemetry, so one value per process is enough.
-func writeLoginFinished(w io.Writer, version protocolVersion, profile loginProfile) error {
+// own telemetry, so one value per process is enough. From 26.4 on it ends with
+// the connection options byte (0x00 when compression is not enabled).
+func writeLoginFinished(w io.Writer, version protocolVersion, profile loginProfile, options byte) error {
 	username := String(profile.Username)
 	fields := []field{&profile.UUID, &username, &profile.Properties}
 	if version.loginFinishedSessionID {
@@ -196,6 +197,10 @@ func writeLoginFinished(w io.Writer, version protocolVersion, profile loginProfi
 			return err
 		}
 		fields = append(fields, &sessionID)
+	}
+	if version.loginX25519 {
+		optionsByte := Byte(options)
+		fields = append(fields, &optionsByte)
 	}
 	return writePacket(w, version.login.clientboundLoginFinished, fields...)
 }

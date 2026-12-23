@@ -13,7 +13,11 @@
 //     (data/pc/<version>/protocol.json), which stores the same registration
 //     order as a {hex id: packet name} mapping;
 //   - 776..777 (26.2, 26.3): the official jars, LoginProtocols and
-//     ConfigurationProtocols.
+//     ConfigurationProtocols;
+//   - 778..779 (26.4, 26.4.1): the official jars, LoginProtocols and
+//     ConfigurationProtocols. 26.4 replaced the RSA login with X25519 key
+//     exchange and added connection options, and 26.4.1 kept the same login
+//     packet list (its changes are in Play and custom payload limits).
 //
 // 26.3 is the reason this table exists. It inserts ClientboundPostEffectsPacket
 // into the configuration clientbound list at 0x0a, after the keep-alive and
@@ -48,6 +52,9 @@ type loginPacketIDs struct {
 	serverboundCustomQueryAnswer int
 	serverboundLoginAcknowledged int
 	serverboundCookieResponse    int
+	// serverboundOptionsApplied is 26.4 (778) and later only. The field is
+	// zero on older rows, so it must only be used with protocolVersion.loginX25519.
+	serverboundOptionsApplied int
 
 	// Clientbound (server to client).
 	clientboundLoginDisconnect  int
@@ -56,6 +63,9 @@ type loginPacketIDs struct {
 	clientboundLoginCompression int
 	clientboundCustomQuery      int
 	clientboundCookieRequest    int
+	// clientboundApplyOptions is 26.4 (778) and later only, like
+	// serverboundOptionsApplied.
+	clientboundApplyOptions int
 }
 
 // configurationPacketIDs is the part of the configuration state XMC uses: the
@@ -96,6 +106,12 @@ type protocolVersion struct {
 	// the connection session id after the game profile, so the client has to
 	// read it and the server has to write it.
 	loginFinishedSessionID bool
+
+	// loginX25519 is set from 26.4 (778) on: the login performs the X25519
+	// handshake with connection options (apply_options/options_applied), and
+	// Login Finished appends the options byte after the session id. Older rows
+	// keep the RSA exchange and the packet names above.
+	loginX25519 bool
 }
 
 // The login and configuration ids that 767..777 share. 26.2 added the session
@@ -130,6 +146,27 @@ var (
 		clientboundKeepAlive:     0x04,
 		clientboundPing:          0x05,
 	}
+
+	// 26.4 kept the login packet ids that existed in 26.3, renamed hello to
+	// key and login_compression to setup_compression, and appended
+	// options_applied (serverbound 0x05) and apply_options (clientbound 0x06).
+	// The old field names still name the same wire slots.
+	loginPacketIDs264 = loginPacketIDs{
+		serverboundLoginStart:        0x00,
+		serverboundKey:               0x01,
+		serverboundCustomQueryAnswer: 0x02,
+		serverboundLoginAcknowledged: 0x03,
+		serverboundCookieResponse:    0x04,
+		serverboundOptionsApplied:    0x05,
+
+		clientboundLoginDisconnect:  0x00,
+		clientboundHello:            0x01, // key
+		clientboundLoginFinished:    0x02,
+		clientboundLoginCompression: 0x03, // setup_compression
+		clientboundCustomQuery:      0x04,
+		clientboundCookieRequest:    0x05,
+		clientboundApplyOptions:     0x06,
+	}
 )
 
 // protocolVersions is ordered by protocol number, oldest first. Only releases
@@ -152,6 +189,8 @@ var protocolVersions = []protocolVersion{
 	{number: 775, name: "26.1", login: loginPacketIDs121, configuration: configurationPacketIDs121},
 	{number: 776, name: "26.2", login: loginPacketIDs121, configuration: configurationPacketIDs121, loginFinishedSessionID: true},
 	{number: 777, name: "26.3", login: loginPacketIDs121, configuration: configurationPacketIDs121, loginFinishedSessionID: true},
+	{number: 778, name: "26.4", login: loginPacketIDs264, configuration: configurationPacketIDs121, loginFinishedSessionID: true, loginX25519: true},
+	{number: 779, name: "26.4.1", login: loginPacketIDs264, configuration: configurationPacketIDs121, loginFinishedSessionID: true, loginX25519: true},
 }
 
 // latestProtocolVersion is the newest row. It is what the client advertises

@@ -77,7 +77,7 @@ message Config {
     string data_channel = 15;
     string padding_channel = 16;
     // Minecraft release the mask presents, as a network protocol number (for
-    // example 777 for 26.3). On the client it is the version its handshake
+    // example 779 for 26.4.1). On the client it is the version its handshake
     // advertises: zero asks the peer for its status and advertises the protocol
     // it reports, falling back to the newest version the mask knows when the
     // peer does not answer (the probe result is cached per destination). On the

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -58,13 +59,13 @@ var (
 )
 
 func newClientConn(ctx context.Context, ownerCtx context.Context, c net.Conn, protocol protocolVersion, profiles []loginProfile, password string, rsaPublicKey []byte, hostname string, paddingSchedule []paddingTurn, yggdrasil *yggdrasilAuth, dataChannel, paddingChannel string) (*clientConn, error) {
-	if len(rsaPublicKey) == 0 && yggdrasil == nil {
+	if !protocol.loginX25519 && len(rsaPublicKey) == 0 && yggdrasil == nil {
 		return nil, fmt.Errorf("empty rsa public key")
 	}
 	if len(profiles) == 0 && yggdrasil == nil {
 		return nil, fmt.Errorf("empty profiles")
 	}
-	if len(password) > MaxLegacyPasswordLength {
+	if !protocol.loginX25519 && len(password) > MaxLegacyPasswordLength {
 		return nil, fmt.Errorf("password is longer than %d bytes", MaxLegacyPasswordLength)
 	}
 	// Handshake runs lazily on the first Read/Write, after dial-only contexts (e.g. gRPC) may already be canceled.
@@ -187,6 +188,9 @@ func (c *clientConn) handshake() error {
 	if err != nil {
 		return fmt.Errorf("write login start: %w", err)
 	}
+	if c.protocol.loginX25519 {
+		return c.handshakeX25519(selectedProfile, string(username), releaseLogin)
+	}
 
 	// From here the server drives the login: Encryption Request, then optionally
 	// Set Compression, then Login Finished; queries and cookie requests can
@@ -283,6 +287,270 @@ func (c *clientConn) handshake() error {
 			return fmt.Errorf("unexpected login packet: 0x%02x", pkt.packetID)
 		}
 	}
+}
+
+// handshakeX25519 runs the Minecraft 26.4 login after Login Start. The server
+// sends its X25519 key, the client answers with its key and the 32-byte
+// integrity tag, and then encryption/compression are switched on only after
+// the matching options packet confirms them.
+func (c *clientConn) handshakeX25519(selectedProfile loginProfile, clientName string, releaseLogin func()) error {
+	var (
+		handledKey           bool
+		session              *sessionKeys
+		joinedSession        bool
+		inboundEncryption    bool
+		outboundEncryption   bool
+		inboundCompression   bool
+		outboundCompression  bool
+		compressionThreshold Varint
+		ivServerToClient     []byte
+		ivClientToServer     []byte
+	)
+
+	for {
+		pkt, readErr := readPacket(c.reader)
+		if readErr != nil {
+			return fmt.Errorf("read login packet: %w", readErr)
+		}
+
+		switch pkt.packetID {
+		case c.protocol.login.clientboundHello:
+			if handledKey {
+				return fmt.Errorf("duplicate key request")
+			}
+			handledKey = true
+
+			var (
+				salt               Long
+				serverID           String
+				serverKey          Bytes
+				shouldAuthenticate Boolean
+			)
+			if err := pkt.readFields(&salt, &serverID, &serverKey, &shouldAuthenticate); err != nil {
+				return fmt.Errorf("read key request fields: %w", err)
+			}
+
+			var (
+				derivedKeys *derivedPasswordKeys
+				err         error
+			)
+			if c.yggdrasil == nil {
+				derivedKeys, err = derivePasswordLoginKeys(c.password, int64(salt), int(c.protocol.number))
+				if err != nil {
+					return err
+				}
+				if !bytes.Equal(serverKey, derivedKeys.serverPublicDER) {
+					return fmt.Errorf("server public key mismatch")
+				}
+			}
+
+			serverPublicKey, err := parseX25519PublicKey(serverKey)
+			if err != nil {
+				return fmt.Errorf("parse server public key: %w", err)
+			}
+			var (
+				clientPrivateKey   *ecdh.PrivateKey
+				clientPublicKeyDER []byte
+			)
+			if c.yggdrasil != nil {
+				clientPrivateKey, err = newX25519Key()
+				if err != nil {
+					return err
+				}
+				clientPublicKeyDER, err = marshalX25519PublicKey(clientPrivateKey.PublicKey())
+				if err != nil {
+					return err
+				}
+			} else {
+				clientPrivateKey = derivedKeys.clientPrivate
+				clientPublicKeyDER = derivedKeys.clientPublicDER
+			}
+			sharedSecret, err := clientPrivateKey.ECDH(serverPublicKey)
+			if err != nil {
+				return fmt.Errorf("derive shared secret: %w", err)
+			}
+
+			transcript := loginTranscript(
+				int(c.protocol.number),
+				int64(salt),
+				bool(shouldAuthenticate),
+				string(serverID),
+				serverKey,
+				clientName,
+				clientPublicKeyDER,
+			)
+
+			keys, err := deriveSessionKeys(sharedSecret, int64(salt), int(c.protocol.number), string(serverID), clientName)
+			if err != nil {
+				return err
+			}
+			session = keys
+			signature := integrityDigest(keys.integritySignature, transcript)
+
+			if c.yggdrasil != nil {
+				if !shouldAuthenticate {
+					return fmt.Errorf("server asked the client not to authenticate: offline-mode servers are not supported")
+				}
+				authDigest := computeAuthDigest(keys.authSignature, serverKey, clientPublicKeyDER)
+				token, joinErr := c.yggdrasil.join(c.ctx, authDigest)
+				if joinErr != nil {
+					return fmt.Errorf("yggdrasil session join: %w", joinErr)
+				}
+				profileUUID, uuidErr := normalizeMinecraftUUID(token.profile.ID)
+				if uuidErr != nil {
+					return fmt.Errorf("yggdrasil session join: %w", uuidErr)
+				}
+				selectedProfile = loginProfile{Username: token.profile.Name, UUID: profileUUID}
+				joinedSession = true
+			}
+
+			var signatureBytes FixedBytes32
+			copy(signatureBytes[:], signature)
+			ivServerToClient, ivClientToServer = javaIVPair(signatureBytes[:])
+
+			clientKeyField := Bytes(clientPublicKeyDER)
+			if err := writePacket(c.writer, c.protocol.login.serverboundKey, &clientKeyField, &signatureBytes); err != nil {
+				return fmt.Errorf("write key response: %w", err)
+			}
+
+		case c.protocol.login.clientboundApplyOptions:
+			if !handledKey || session == nil {
+				return fmt.Errorf("connection options before key exchange")
+			}
+			var options Byte
+			if err := pkt.readFields(&options); err != nil {
+				return fmt.Errorf("read connection options: %w", err)
+			}
+			encryption, compression := connectionOptions(options)
+
+			// Mirrors the vanilla order: apply inbound settings, send the
+			// acknowledgement under the old outbound settings, then apply
+			// outbound settings.
+			if encryption {
+				if inboundEncryption {
+					return fmt.Errorf("duplicate encryption option")
+				}
+				reader, err := newCryptoReaderWithKey(c.reader, session.streamAToB, ivServerToClient)
+				if err != nil {
+					return fmt.Errorf("new crypto reader: %w", err)
+				}
+				c.reader = reader
+				inboundEncryption = true
+			}
+			if compression && compressionThreshold >= 0 && !inboundCompression {
+				c.reader = newCompressionReader(c.reader)
+				inboundCompression = true
+			}
+
+			if err := writePacket(c.writer, c.protocol.login.serverboundOptionsApplied); err != nil {
+				return fmt.Errorf("write options applied: %w", err)
+			}
+
+			if encryption {
+				if outboundEncryption {
+					return fmt.Errorf("duplicate encryption option")
+				}
+				writer, err := newCryptoWriterWithKey(c.writer, session.streamBToA, ivClientToServer)
+				if err != nil {
+					return fmt.Errorf("new crypto writer: %w", err)
+				}
+				c.writer = writer
+				outboundEncryption = true
+			}
+			if compression && compressionThreshold >= 0 && !outboundCompression {
+				c.writer = newCompressionWriter(c.writer)
+				outboundCompression = true
+			}
+
+		case c.protocol.login.clientboundLoginCompression:
+			// 26.4 split the old login_compression in two: this packet only
+			// stores the threshold, and compression starts when an options
+			// byte (apply_options or login_finished) sets its bit.
+			if err := pkt.readFields(&compressionThreshold); err != nil {
+				return fmt.Errorf("read login compression threshold: %w", err)
+			}
+
+		case c.protocol.login.clientboundCustomQuery:
+			if answerErr := c.answerCustomQuery(pkt); answerErr != nil {
+				return answerErr
+			}
+
+		case c.protocol.login.clientboundCookieRequest:
+			if answerErr := c.answerCookieRequest(pkt); answerErr != nil {
+				return answerErr
+			}
+
+		case c.protocol.login.clientboundLoginDisconnect:
+			var reason String
+			if readErr := pkt.readFields(&reason); readErr != nil {
+				return fmt.Errorf("authentication rejected")
+			}
+			if isProtocolVersionReject(string(reason)) {
+				forgetProbedVersions()
+			}
+			return fmt.Errorf("authentication rejected: %s", reason)
+
+		case c.protocol.login.clientboundLoginFinished:
+			if !handledKey || session == nil {
+				return fmt.Errorf("server finished the login without an encryption request: offline-mode servers are not supported")
+			}
+			// The password mode proves the server has the password by reading
+			// its encrypted Login Finished; without encryption that proof does
+			// not exist.
+			if !inboundEncryption || !outboundEncryption {
+				return fmt.Errorf("server finished the login without applying encryption")
+			}
+
+			receivedProfile, options, finishErr := c.readLoginFinishedX25519(pkt)
+			if finishErr != nil {
+				return fmt.Errorf("read login finished fields: %w", finishErr)
+			}
+			releaseLogin()
+			if verifyErr := c.verifyLoginProfile(receivedProfile, selectedProfile, joinedSession); verifyErr != nil {
+				return verifyErr
+			}
+			selectedProfile = receivedProfile
+
+			_, compression := connectionOptions(options)
+			if compression && compressionThreshold >= 0 && !inboundCompression {
+				c.reader = newCompressionReader(c.reader)
+				inboundCompression = true
+			}
+			loginAcknowledgedLength, writeErr := writePacketWithLength(c.writer, c.protocol.login.serverboundLoginAcknowledged)
+			if writeErr != nil {
+				return fmt.Errorf("write login acknowledged: %w", writeErr)
+			}
+			if compression && compressionThreshold >= 0 && !outboundCompression {
+				c.writer = newCompressionWriter(c.writer)
+				outboundCompression = true
+			}
+			return c.startProxy(loginAcknowledgedLength)
+
+		default:
+			return fmt.Errorf("unexpected login packet: 0x%02x", pkt.packetID)
+		}
+	}
+}
+
+func (c *clientConn) readLoginFinishedX25519(pkt *mcPacket) (loginProfile, Byte, error) {
+	var (
+		profile  loginProfile
+		username String
+		options  Byte
+	)
+	fields := []readField{&profile.UUID, &username, &profile.Properties}
+	if c.protocol.loginFinishedSessionID {
+		var sessionID UUID
+		fields = append(fields, &sessionID)
+	}
+	if c.protocol.loginX25519 {
+		fields = append(fields, &options)
+	}
+	if err := pkt.readFields(fields...); err != nil {
+		return loginProfile{}, 0, err
+	}
+	profile.Username = string(username)
+	return profile, options, nil
 }
 
 // handleEncryptionRequest performs the shared-secret exchange and reports the

@@ -15,9 +15,11 @@ import (
 // time.Duration on every platform.
 const maxPaddingDelayMilliseconds = int64(math.MaxInt64 / int64(time.Millisecond))
 
-// MaxLegacyPasswordLength is the longest pre-shared password the login can
-// carry. The verify token (4 random bytes) and the password travel together in
-// one RSA-1024 PKCS#1 v1.5 block, which holds at most 128-11 bytes.
+// MaxLegacyPasswordLength is the longest pre-shared password the pre-26.4
+// login can carry. The verify token (4 random bytes) and the password travel
+// together in one RSA-1024 PKCS#1 v1.5 block, which holds at most 128-11 bytes.
+// The 26.4 login does not put the password in that block; it authenticates the
+// handshake transcript with a PBKDF2-derived key instead.
 const MaxLegacyPasswordLength = 128 - 11 - 4
 
 func (c *Config) wrapClientAuth() (*yggdrasilAuth, error) {

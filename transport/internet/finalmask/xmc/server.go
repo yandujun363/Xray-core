@@ -3,6 +3,7 @@ package xmc
 import (
 	"bufio"
 	"context"
+	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/subtle"
@@ -428,6 +429,9 @@ func (c *serverConn) login() error {
 		return c.rejectLogin(genericReason(exceptionInvalidUsername))
 	}
 	profile, found := findProfile(c.profiles, string(username), uuid)
+	if c.protocol.loginX25519 {
+		return c.loginX25519(string(username), uuid, profile, found)
+	}
 
 	// encrypt request
 
@@ -562,7 +566,7 @@ func (c *serverConn) login() error {
 	// login that ran without it, and the tunnel payloads are already compressed
 	// or encrypted by whoever produced them. The client still negotiates the
 	// compressed framing when the peer is a real server that enables it.
-	if err = writeLoginFinished(c.writer, c.protocol, profile); err != nil {
+	if err = writeLoginFinished(c.writer, c.protocol, profile, 0); err != nil {
 		return fmt.Errorf("write login finished: %w", err)
 	}
 
@@ -584,6 +588,184 @@ func (c *serverConn) login() error {
 	// Vanilla's 30 s applies to the login, not to the configuration that
 	// follows, and the startup padding is validated against the longer budget,
 	// so the window is restored before the padding starts.
+	if err = c.deadlines.extendHandshake(handshakeTimeout); err != nil {
+		return fmt.Errorf("set deadline: %w", err)
+	}
+
+	return c.startProxy(loginAcknowledgedLength)
+}
+
+// loginX25519 runs the Minecraft 26.4 login after Login Start: X25519 key
+// exchange, connection options, then Login Finished and the acknowledgement.
+// Encryption is installed only after the client's options_applied, so every
+// rejection before that point is plaintext, exactly like vanilla.
+func (c *serverConn) loginX25519(username string, uuid UUID, configuredProfile loginProfile, found bool) error {
+	salt, err := generateConnectionSalt()
+	if err != nil {
+		return err
+	}
+
+	var (
+		serverPrivateKey   *ecdh.PrivateKey
+		serverPublicKeyDER []byte
+		derivedKeys        *derivedPasswordKeys
+	)
+	if c.yggdrasil != nil {
+		serverPrivateKey, err = currentServerX25519Key()
+		if err != nil {
+			return err
+		}
+		serverPublicKeyDER, err = marshalX25519PublicKey(serverPrivateKey.PublicKey())
+		if err != nil {
+			return err
+		}
+	} else {
+		derivedKeys, err = derivePasswordLoginKeys(c.password, salt, int(c.protocol.number))
+		if err != nil {
+			return err
+		}
+		serverPrivateKey = derivedKeys.serverPrivate
+		serverPublicKeyDER = derivedKeys.serverPublicDER
+	}
+
+	const (
+		serverName         = "server"
+		shouldAuthenticate = true
+	)
+
+	serverID := String(serverName)
+	serverKeyField := Bytes(serverPublicKeyDER)
+	authBoolean := Boolean(shouldAuthenticate)
+	saltField := Long(salt)
+	if err = writePacket(c.writer, c.protocol.login.clientboundHello, &saltField, &serverID, &serverKeyField, &authBoolean); err != nil {
+		return fmt.Errorf("write key request: %w", err)
+	}
+
+	pkt, err := c.readLoginPacket()
+	if err != nil {
+		return fmt.Errorf("read key response: %w", err)
+	}
+	if pkt.packetID == c.protocol.login.serverboundLoginStart {
+		return c.rejectLogin(genericReason(exceptionUnexpectedHello))
+	}
+	if pkt.packetID != c.protocol.login.serverboundKey {
+		return fmt.Errorf("bad key response packet id: 0x%02x", pkt.packetID)
+	}
+
+	var (
+		clientKeyField Bytes
+		receivedSig    FixedBytes32
+	)
+	if err = pkt.readFields(&clientKeyField, &receivedSig); err != nil {
+		return fmt.Errorf("read key response: %w", err)
+	}
+
+	clientPublicKey, err := parseX25519PublicKey(clientKeyField)
+	if err != nil {
+		return c.rejectLogin(genericReason(exceptionProtocolError))
+	}
+	sharedSecret, err := serverPrivateKey.ECDH(clientPublicKey)
+	if err != nil {
+		return c.rejectLogin(genericReason(exceptionProtocolError))
+	}
+	transcript := loginTranscript(
+		int(c.protocol.number),
+		salt,
+		shouldAuthenticate,
+		serverName,
+		serverPublicKeyDER,
+		username,
+		clientKeyField,
+	)
+
+	keys, err := deriveSessionKeys(sharedSecret, salt, int(c.protocol.number), serverName, username)
+	if err != nil {
+		return err
+	}
+	expectedSignature := integrityDigest(keys.integritySignature, transcript)
+	if !signaturesEqual(expectedSignature, receivedSig[:]) {
+		return c.rejectLogin(genericReason(exceptionProtocolError))
+	}
+
+	var (
+		profile = configuredProfile
+		reason  string
+	)
+	if c.yggdrasil != nil {
+		authDigest := computeAuthDigest(keys.authSignature, serverPublicKeyDER, clientKeyField)
+		profile, err = c.verifyYggdrasilLogin(username, uuid, authDigest)
+		if err != nil {
+			reason = yggdrasilRejectReason(err)
+		} else if !c.yggdrasilAllows(profile) {
+			logYggdrasilNotAllowed(profile)
+			reason = disconnectNotWhitelisted
+		}
+	} else {
+		if subtle.ConstantTimeCompare(clientKeyField, derivedKeys.clientPublicDER) != 1 {
+			reason = disconnectUnverifiedUsername
+		} else if !found {
+			reason = disconnectNotWhitelisted
+		}
+	}
+	if reason != "" {
+		if writeErr := writeDisconnectPacket(c.writer, c.protocol.login.clientboundLoginDisconnect, reason); writeErr != nil {
+			return fmt.Errorf("write login disconnect: %w", writeErr)
+		}
+		return fmt.Errorf("authentication rejected")
+	}
+
+	ivServerToClient, ivClientToServer := javaIVPair(receivedSig[:])
+
+	// apply_options is only a request; the cipher is installed after the
+	// client's options_applied.
+	options := Byte(connectionOptionEncryption)
+	if err = writePacket(c.writer, c.protocol.login.clientboundApplyOptions, &options); err != nil {
+		return fmt.Errorf("write apply options: %w", err)
+	}
+
+	pkt, err = c.readLoginPacket()
+	if err != nil {
+		return fmt.Errorf("read options applied: %w", err)
+	}
+	if pkt.packetID != c.protocol.login.serverboundOptionsApplied {
+		return fmt.Errorf("bad options applied packet id: 0x%02x", pkt.packetID)
+	}
+	if len(pkt.data) != 0 {
+		return fmt.Errorf("bad options applied packet data length: %d", len(pkt.data))
+	}
+
+	reader, err := newCryptoReaderWithKey(c.reader, keys.streamBToA, ivClientToServer)
+	if err != nil {
+		return fmt.Errorf("new crypto reader: %w", err)
+	}
+	writer, err := newCryptoWriterWithKey(c.writer, keys.streamAToB, ivServerToClient)
+	if err != nil {
+		return fmt.Errorf("new crypto writer: %w", err)
+	}
+	c.reader = reader
+	c.writer = writer
+
+	// No setup_compression and options=0 is the same wire as a vanilla server
+	// with network-compression-threshold=-1.
+	if err = writeLoginFinished(c.writer, c.protocol, profile, 0); err != nil {
+		return fmt.Errorf("write login finished: %w", err)
+	}
+
+	var loginAcknowledgedLength int
+	pkt, loginAcknowledgedLength, err = c.readLoginPacketWithLength()
+	if err != nil {
+		return fmt.Errorf("read login acknowledged: %w", err)
+	}
+	if pkt.packetID == c.protocol.login.serverboundLoginStart {
+		return c.rejectLogin(genericReason(exceptionUnexpectedHello))
+	}
+	if pkt.packetID == c.protocol.login.serverboundKey {
+		return c.rejectLogin(genericReason(exceptionUnexpectedKey))
+	}
+	if err = validateLoginAcknowledgedPacket(pkt, c.protocol.login.serverboundLoginAcknowledged); err != nil {
+		return err
+	}
+
 	if err = c.deadlines.extendHandshake(handshakeTimeout); err != nil {
 		return fmt.Errorf("set deadline: %w", err)
 	}
@@ -864,15 +1046,19 @@ func wrapConnServer(ctx context.Context, c net.Conn, protocol protocolVersion, p
 	if len(profiles) == 0 && yggdrasil == nil {
 		return nil, fmt.Errorf("empty profiles")
 	}
-	if len(rsaPrivateKeyDER) == 0 {
-		return nil, fmt.Errorf("empty rsa private key")
-	}
-	if len(rsaPublicKey) == 0 {
-		return nil, fmt.Errorf("empty rsa public key")
-	}
-	rsaPrivateKey, err := x509.ParsePKCS1PrivateKey(rsaPrivateKeyDER)
-	if err != nil {
-		return nil, fmt.Errorf("parse rsa private key: %w", err)
+	var rsaPrivateKey *rsa.PrivateKey
+	if !protocol.loginX25519 {
+		if len(rsaPrivateKeyDER) == 0 {
+			return nil, fmt.Errorf("empty rsa private key")
+		}
+		if len(rsaPublicKey) == 0 {
+			return nil, fmt.Errorf("empty rsa public key")
+		}
+		var err error
+		rsaPrivateKey, err = x509.ParsePKCS1PrivateKey(rsaPrivateKeyDER)
+		if err != nil {
+			return nil, fmt.Errorf("parse rsa private key: %w", err)
+		}
 	}
 
 	connCtx, cancel := context.WithCancel(ctx)

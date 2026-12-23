@@ -27,6 +27,17 @@ func newCryptoReader(r io.Reader, sharedSecret []byte) (*cryptoStream, error) {
 	return &cryptoStream{stream: stream, r: r}, nil
 }
 
+// newCryptoReaderWithKey builds a CFB8 decrypt stream from a separate key and
+// IV, which is what the 26.4 login derives (the pre-26.4 login used the shared
+// secret as both).
+func newCryptoReaderWithKey(r io.Reader, key, iv []byte) (*cryptoStream, error) {
+	blockCipher, err := newAESCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return &cryptoStream{stream: newCFB8Decrypt(blockCipher, iv), r: r}, nil
+}
+
 func newAESCipher(sharedSecret []byte) (cipher.Block, error) {
 	blockCipher, err := aes.NewCipher(sharedSecret)
 	if err != nil {
@@ -79,6 +90,15 @@ func newCryptoWriter(w io.Writer, sharedSecret []byte) (*cryptoStream, error) {
 	stream := newCFB8Encrypt(blockCipher, sharedSecret)
 
 	return &cryptoStream{stream: stream, w: w}, nil
+}
+
+// newCryptoWriterWithKey is newCryptoReaderWithKey for the outbound direction.
+func newCryptoWriterWithKey(w io.Writer, key, iv []byte) (*cryptoStream, error) {
+	blockCipher, err := newAESCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return &cryptoStream{stream: newCFB8Encrypt(blockCipher, iv), w: w}, nil
 }
 
 func (c *cryptoStream) Write(b []byte) (int, error) {

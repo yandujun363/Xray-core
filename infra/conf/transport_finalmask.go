@@ -1213,6 +1213,9 @@ func (c *XMC) Build() (proto.Message, error) {
 		if len(c.Password) > xmc.MaxLegacyPasswordLength {
 			return nil, fmt.Errorf("minecraft password is longer than %d bytes", xmc.MaxLegacyPasswordLength)
 		}
+		if reason := xmc.WeakPasswordReason(c.Password); reason != "" {
+			errors.LogWarning(context.Background(), "XMC: weak password: ", reason, ". The password mode derives public login keys from the password, so a captured connection can be used to guess it offline; use a long random password.")
+		}
 		derived, err := xmc.DeriveRSAKey(c.Password)
 		if err != nil {
 			return nil, fmt.Errorf("derive minecraft rsa key: %w", err)

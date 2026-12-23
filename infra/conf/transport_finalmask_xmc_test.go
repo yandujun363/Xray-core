@@ -329,7 +329,15 @@ func TestXMCBuildProtocolVersion(t *testing.T) {
 		t.Fatalf("protocol version = %d, want 775", got)
 	}
 
-	if _, err = (&XMC{Password: "test-password", Profiles: []XMCProfile{profile}, ProtocolVersion: 778}).Build(); err == nil || !strings.Contains(err.Error(), "unsupported protocol version 778") {
+	built, err = (&XMC{Password: "test-password", Profiles: []XMCProfile{profile}, ProtocolVersion: 778}).Build()
+	if err != nil {
+		t.Fatalf("build XMC config with protocol 778: %v", err)
+	}
+	if got := built.(*xmc.Config).ProtocolVersion; got != 778 {
+		t.Fatalf("protocol version = %d, want 778", got)
+	}
+
+	if _, err = (&XMC{Password: "test-password", Profiles: []XMCProfile{profile}, ProtocolVersion: 780}).Build(); err == nil || !strings.Contains(err.Error(), "unsupported protocol version 780") {
 		t.Fatalf("expected an unknown protocol version to be rejected, got %v", err)
 	}
 }

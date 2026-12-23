@@ -268,7 +268,7 @@ type Config struct {
 	DataChannel    string `protobuf:"bytes,15,opt,name=data_channel,json=dataChannel,proto3" json:"data_channel,omitempty"`
 	PaddingChannel string `protobuf:"bytes,16,opt,name=padding_channel,json=paddingChannel,proto3" json:"padding_channel,omitempty"`
 	// Minecraft release the mask presents, as a network protocol number (for
-	// example 777 for 26.3). On the client it is the version its handshake
+	// example 779 for 26.4.1). On the client it is the version its handshake
 	// advertises: zero asks the peer for its status and advertises the protocol
 	// it reports, falling back to the newest version the mask knows when the
 	// peer does not answer (the probe result is cached per destination). On the
