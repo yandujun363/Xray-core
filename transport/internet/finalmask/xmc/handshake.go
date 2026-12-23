@@ -15,19 +15,6 @@ const (
 	handshakeHostUTF8MaxBytes = 3
 )
 
-// queryProperties mirrors Minecraft 26.4's QueryProperties: a list of
-// URL-encoded key/value pairs separated by '&'. Duplicate keys keep the last
-// value, an entry without '=' has an empty value, and URLDecoder semantics
-// apply ('+' is a space, percent escapes are UTF-8).
-type queryProperty struct {
-	key   string
-	value string
-}
-
-type queryProperties struct {
-	entries []queryProperty
-}
-
 func decodeQueryComponent(value string) (string, error) {
 	decoded, err := url.QueryUnescape(value)
 	if err != nil {
@@ -59,106 +46,47 @@ func encodeQueryComponent(value string) string {
 	return builder.String()
 }
 
-func parseQueryProperties(flat string) (queryProperties, error) {
-	if flat == "" {
-		return queryProperties{}, nil
+// parseIntentionHost splits a ClientIntentionPacket host at the first '?' and
+// returns the value of the connection id property (_id), keeping the last
+// duplicate like Java's QueryProperties. Other query properties are decoded
+// only so a malformed escape still fails the way URLDecoder does; they are not
+// retained or re-serialized.
+func parseIntentionHost(raw string) (host, connectionID string, err error) {
+	host = raw
+	query := ""
+	if start := strings.IndexByte(raw, handshakeQueryStart); start >= 0 {
+		host = raw[:start]
+		query = raw[start+1:]
 	}
-	parts := strings.Split(flat, string(handshakeQuerySeparator))
-	entries := make([]queryProperty, 0, len(parts))
-	positions := make(map[string]int, len(parts))
-	for _, part := range parts {
+	if query == "" {
+		return host, "", nil
+	}
+
+	for _, part := range strings.Split(query, string(handshakeQuerySeparator)) {
 		rawKey, rawValue, hasValue := strings.Cut(part, string(handshakeQueryAssign))
-		key, err := decodeQueryComponent(rawKey)
-		if err != nil {
-			return queryProperties{}, fmt.Errorf("handshake query key %q: %w", rawKey, err)
+		key, decodeErr := decodeQueryComponent(rawKey)
+		if decodeErr != nil {
+			return "", "", fmt.Errorf("handshake query key %q: %w", rawKey, decodeErr)
 		}
 		value := ""
 		if hasValue {
-			value, err = decodeQueryComponent(rawValue)
-			if err != nil {
-				return queryProperties{}, fmt.Errorf("handshake query value %q: %w", rawValue, err)
+			value, decodeErr = decodeQueryComponent(rawValue)
+			if decodeErr != nil {
+				return "", "", fmt.Errorf("handshake query value %q: %w", rawValue, decodeErr)
 			}
 		}
-		if position, found := positions[key]; found {
-			entries[position].value = value
-			continue
-		}
-		positions[key] = len(entries)
-		entries = append(entries, queryProperty{key: key, value: value})
-	}
-	return queryProperties{entries: entries}, nil
-}
-
-func (q queryProperties) get(key string) (string, bool) {
-	for _, entry := range q.entries {
-		if entry.key == key {
-			return entry.value, true
+		if key == handshakeKeyID {
+			connectionID = value
 		}
 	}
-	return "", false
-}
-
-func (q queryProperties) with(key, value string) queryProperties {
-	entries := append([]queryProperty(nil), q.entries...)
-	for i := range entries {
-		if entries[i].key == key {
-			entries[i].value = value
-			return queryProperties{entries: entries}
-		}
-	}
-	return queryProperties{entries: append(entries, queryProperty{key: key, value: value})}
-}
-
-func (q queryProperties) asMap() map[string]string {
-	result := make(map[string]string, len(q.entries))
-	for _, entry := range q.entries {
-		result[entry.key] = entry.value
-	}
-	return result
-}
-
-func (q queryProperties) asString() string {
-	if len(q.entries) == 0 {
-		return ""
-	}
-	var builder strings.Builder
-	for i, entry := range q.entries {
-		if i > 0 {
-			builder.WriteByte(handshakeQuerySeparator)
-		}
-		builder.WriteString(encodeQueryComponent(entry.key))
-		if entry.value != "" {
-			builder.WriteByte(handshakeQueryAssign)
-			builder.WriteString(encodeQueryComponent(entry.value))
-		}
-	}
-	return builder.String()
-}
-
-// intentionHost is the parsed form of ClientIntentionPacket's host field.
-// Minecraft splits at the first '?' on the server; the client input side uses
-// the last '?' and then the first '@' (see formatClientHandshakeHost).
-type intentionHost struct {
-	host  string
-	query string
-}
-
-func parseIntentionHost(raw string) intentionHost {
-	if start := strings.IndexByte(raw, handshakeQueryStart); start >= 0 {
-		return intentionHost{host: raw[:start], query: raw[start+1:]}
-	}
-	return intentionHost{host: raw}
-}
-
-func (h intentionHost) properties() (queryProperties, error) {
-	return parseQueryProperties(h.query)
+	return host, connectionID, nil
 }
 
 // formatClientHandshakeHost turns the configured Minecraft hostname into the
-// string a vanilla 26.4+ client writes in ClientIntentionPacket. It supports
-// the client-side "<id>@<host>" input and "?key=value&..." query properties.
-// XMC does not perform SRV resolution, so "_o" and other parameters are taken
-// as configured rather than synthesized.
+// string a vanilla 26.4+ client writes in ClientIntentionPacket. Only the
+// client-side "<id>@<host>" form is supported; arbitrary query parameters are
+// not parsed or forwarded. Earlier protocol rows send the configured host
+// unchanged.
 func formatClientHandshakeHost(input string, protocol protocolVersion) (string, error) {
 	if !protocol.loginX25519 {
 		if err := validateHandshakeHost(input, protocol.handshakeHostMaxLength); err != nil {
@@ -168,28 +96,26 @@ func formatClientHandshakeHost(input string, protocol protocolVersion) (string, 
 	}
 
 	host := input
-	properties := queryProperties{}
-	if start := strings.LastIndexByte(host, handshakeQueryStart); start >= 0 {
-		parsed, err := parseQueryProperties(host[start+1:])
-		if err != nil {
-			return "", fmt.Errorf("handshake query: %w", err)
-		}
-		properties = parsed
-		host = host[:start]
-	}
-	if separator := strings.IndexByte(host, '@'); separator >= 0 {
-		properties = properties.with(handshakeKeyID, host[:separator])
-		host = host[separator+1:]
+	connectionID := ""
+	hasConnectionID := false
+	if separator := strings.IndexByte(input, '@'); separator >= 0 {
+		connectionID = input[:separator]
+		host = input[separator+1:]
+		hasConnectionID = true
 	}
 	if host == "" {
 		return "", fmt.Errorf("empty handshake host")
 	}
-	if strings.ContainsRune(host, '@') {
-		return "", fmt.Errorf("invalid handshake host %q", host)
+	if strings.ContainsAny(host, "@?") {
+		return "", fmt.Errorf("invalid handshake host %q: use <id>@<host> to set the connection id", host)
 	}
+
 	formatted := host
-	if query := properties.asString(); query != "" {
-		formatted += "?" + query
+	if hasConnectionID {
+		formatted += "?" + handshakeKeyID
+		if connectionID != "" {
+			formatted += "=" + encodeQueryComponent(connectionID)
+		}
 	}
 	if err := validateHandshakeHost(formatted, protocol.handshakeHostMaxLength); err != nil {
 		return "", err

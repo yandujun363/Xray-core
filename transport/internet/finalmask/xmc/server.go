@@ -66,9 +66,6 @@ type serverConn struct {
 	// protocol is the row selected from the client's handshake. Both ends have
 	// to use the same ids, and the client is the side that names the version.
 	protocol protocolVersion
-	// handshakeHost is the parsed ClientIntentionPacket host (host plus query
-	// properties such as _id and _o) once the handshake packet was accepted.
-	handshakeHost intentionHost
 	// allowedConnectionIDs is vanilla's allowed-connection-ids check for the
 	// 26.4+ handshake _id property.
 	allowedConnectionIDs allowedConnectionIDs
@@ -141,27 +138,28 @@ func (c *serverConn) handshake() error {
 		return fmt.Errorf("bad handshake packet id")
 	}
 
-	err = pkt.readFields(&protocolNumber, &serverAddress, &serverPort, &nextState)
+	trailing, err := pkt.readFieldsExact(&protocolNumber, &serverAddress, &serverPort, &nextState)
 	if err != nil {
 		return fmt.Errorf("read handshake packet: %w", err)
+	}
+	if c.protocol.loginX25519 && trailing != 0 {
+		// Vanilla's decoder rejects a larger-than-expected intention packet;
+		// the handshake state has no encoder for a disconnect packet, so the
+		// channel just closes. Protocol rows up to 26.3 keep their original
+		// parsing behavior.
+		return fmt.Errorf("read handshake packet: %d bytes extra whilst reading packet serverbound/minecraft:intention", trailing)
 	}
 	if err = validateHandshakeHost(string(serverAddress), c.protocol.handshakeHostMaxLength); err != nil {
 		return fmt.Errorf("read handshake packet: %w", err)
 	}
-	if c.protocol.loginX25519 {
-		c.handshakeHost = parseIntentionHost(string(serverAddress))
-		if c.allowedConnectionIDs.enabled {
-			properties, queryErr := c.handshakeHost.properties()
-			if queryErr != nil {
-				return fmt.Errorf("read handshake host query: %w", queryErr)
-			}
-			id, _ := properties.get(handshakeKeyID)
-			if !c.allowedConnectionIDs.allows(id) {
-				return fmt.Errorf("connection id not allowed")
-			}
+	if c.protocol.loginX25519 && c.allowedConnectionIDs.enabled {
+		_, id, queryErr := parseIntentionHost(string(serverAddress))
+		if queryErr != nil {
+			return fmt.Errorf("read handshake host query: %w", queryErr)
 		}
-	} else {
-		c.handshakeHost = intentionHost{host: string(serverAddress)}
+		if !c.allowedConnectionIDs.allows(id) {
+			return fmt.Errorf("connection id not allowed")
+		}
 	}
 
 	switch nextState {
@@ -287,9 +285,27 @@ func (c *serverConn) answerLegacyPing() (handled bool, err error) {
 		return false, nil
 	}
 
-	consumed, body, ok := legacyResponse(data, c.protocol)
+	consumed, body, host, hasHost, ok := legacyResponse(data, c.protocol)
 	if !ok {
 		return false, nil
+	}
+	if c.protocol.loginX25519 && c.allowedConnectionIDs.enabled {
+		allowed := false
+		if hasHost {
+			_, id, queryErr := parseIntentionHost(host)
+			if queryErr == nil {
+				allowed = c.allowedConnectionIDs.allows(id)
+			}
+		} else {
+			// LegacyQueryHandler passes UNKNOWN_SERVER_DETAILS (no
+			// properties) for the <1.3 and 1.4-1.5 forms.
+			allowed = c.allowedConnectionIDs.allows("")
+		}
+		if !allowed {
+			// The check runs before the response is written, so a rejected
+			// ping is closed without an answer.
+			return true, fmt.Errorf("legacy ping connection id not allowed")
+		}
 	}
 	if _, err := reader.Discard(consumed); err != nil {
 		return true, fmt.Errorf("read legacy ping: %w", err)
@@ -304,9 +320,9 @@ func (c *serverConn) answerLegacyPing() (handled bool, err error) {
 // returns how many of them the answer consumed. A lone prefix is the pre-1.3
 // ping, prefix plus version byte is the 1.4-1.5 ping (no payload), and a 1.6
 // ping carries the custom payload vanilla validates before answering.
-func legacyResponse(data []byte, server protocolVersion) (consumed int, body string, ok bool) {
+func legacyResponse(data []byte, server protocolVersion) (consumed int, body, host string, hasHost, ok bool) {
 	if len(data) < 1 || data[0] != legacyPingPrefix {
-		return 0, "", false
+		return 0, "", "", false, false
 	}
 
 	const motd, online, maxPlayers = "A Minecraft Server", 0, 20
@@ -314,24 +330,25 @@ func legacyResponse(data []byte, server protocolVersion) (consumed int, body str
 	version1 := fmt.Sprintf("§1\x00%d\x00%s\x00%s\x00%d\x00%d", legacyPingProtocolVersion, server.name, motd, online, maxPlayers)
 
 	if len(data) == 1 {
-		return 1, version0, true
+		return 1, version0, "", false, true
 	}
 	if data[1] != legacyPingVersionOne {
-		return 0, "", false
+		return 0, "", "", false, false
 	}
 	if len(data) == 2 {
-		return 2, version1, true
+		return 2, version1, "", false, true
 	}
-	if !validLegacyCustomPayload(data[2:]) {
-		return 0, "", false
+	host, valid := legacyCustomPayloadHost(data[2:])
+	if !valid {
+		return 0, "", "", false, false
 	}
-	return len(data), version1, true
+	return len(data), version1, host, true, true
 }
 
-// validLegacyCustomPayload mirrors LegacyQueryHandler.readCustomPayloadPacket:
+// legacyCustomPayloadHost mirrors LegacyQueryHandler.readCustomPayloadPacket:
 // the 1.6 ping carries a plugin message on MC|PingHost whose payload declares
 // the remaining bytes, a protocol version at least 73, the host and the port.
-func validLegacyCustomPayload(data []byte) bool {
+func legacyCustomPayloadHost(data []byte) (string, bool) {
 	offset := 0
 	readByte := func() (byte, bool) {
 		if offset >= len(data) {
@@ -380,28 +397,29 @@ func validLegacyCustomPayload(data []byte) bool {
 
 	packetID, ok := readByte()
 	if !ok || packetID != legacyCustomPayloadPacket {
-		return false
+		return "", false
 	}
 	channel, ok := readLegacyString()
 	if !ok || channel != legacyPingHostChannel {
-		return false
+		return "", false
 	}
 	payloadSize, ok := readShort()
 	if !ok || payloadSize != len(data)-offset {
-		return false
+		return "", false
 	}
 	protocol, ok := readByte()
 	if !ok || protocol < legacyPingMinProtocol {
-		return false
+		return "", false
 	}
-	if _, ok := readLegacyString(); !ok {
-		return false
+	host, ok := readLegacyString()
+	if !ok {
+		return "", false
 	}
 	port, ok := readInt()
 	if !ok || port > 65535 {
-		return false
+		return "", false
 	}
-	return true
+	return host, true
 }
 
 // writeLegacyKick writes the pre-1.7 kick packet: 0xFF, the UTF-16 code unit
@@ -426,6 +444,11 @@ func (c *serverConn) login() error {
 
 	pkt, err := c.readLoginPacket()
 	if err != nil {
+		if c.protocol.loginX25519 {
+			if handled, rejectErr := c.rejectLoginFrameError(err); handled {
+				return rejectErr
+			}
+		}
 		return fmt.Errorf("read login start packet: %w", err)
 	}
 
@@ -438,16 +461,28 @@ func (c *serverConn) login() error {
 		uuid     UUID
 	)
 
-	err = pkt.readFields(&username, &uuid)
-	if err != nil {
-		// A name longer than sixteen characters fails vanilla's readUtf(16)
-		// while the packet is decoded, so it never reaches the username check
-		// and the client sees a decoder error. The text is fixed, so the mask
-		// sends the same bytes; anything else is not a shape vanilla produces.
-		if errors.Is(err, errPlayerNameTooLong) {
+	if c.protocol.loginX25519 {
+		trailing, err := pkt.readFieldsExact(&username, &uuid)
+		if err != nil {
+			// Any field decode failure inside the Login Start packet is wrapped
+			// by IdDispatchCodec as "Failed to decode packet
+			// 'serverbound/minecraft:hello'", including a name longer than
+			// sixteen characters; vanilla's decoder error takes this exact form.
 			return c.rejectLogin(genericReason(exceptionNameTooLong))
 		}
-		return fmt.Errorf("read login start packet: %w", err)
+		if trailing != 0 {
+			meta := serverboundLoginPackets264[0]
+			return c.rejectLogin(genericReason(loginExtraBytesException(meta, trailing)))
+		}
+	} else {
+		// Protocol rows up to 26.3 keep their original decoding behavior.
+		err = pkt.readFields(&username, &uuid)
+		if err != nil {
+			if errors.Is(err, errPlayerNameTooLong) {
+				return c.rejectLogin(genericReason(exceptionNameTooLong))
+			}
+			return fmt.Errorf("read login start packet: %w", err)
+		}
 	}
 	if !validPlayerName(string(username)) {
 		return c.rejectLogin(genericReason(exceptionInvalidUsername))
@@ -667,24 +702,24 @@ func (c *serverConn) loginX25519(username string, uuid UUID, configuredProfile l
 
 	pkt, err := c.readLoginPacket()
 	if err != nil {
+		if handled, rejectErr := c.rejectLoginFrameError(err); handled {
+			return rejectErr
+		}
 		return fmt.Errorf("read key response: %w", err)
 	}
-	if pkt.packetID == c.protocol.login.serverboundLoginStart {
-		return c.rejectLogin(genericReason(exceptionUnexpectedHello))
+	parsedKey, result, extraOrID := decodeServerboundLoginPacket264(pkt)
+	if result != loginPacketDecodeOK || pkt.packetID != c.protocol.login.serverboundKey {
+		return c.rejectServerboundLoginPacket264(pkt.packetID, result, extraOrID, loginStateKey264)
 	}
-	if pkt.packetID != c.protocol.login.serverboundKey {
-		return fmt.Errorf("bad key response packet id: 0x%02x", pkt.packetID)
+	// X448 is a valid XDH key at the codec layer; the handler's SessionKeyExchange
+	// only accepts X25519 and throws UnsupportedOperationException, which becomes
+	// the generic "Protocol error" disconnect.
+	if parsedKey.clientKeyKind != xdhKeyX25519 {
+		return c.rejectLogin(genericReason(exceptionProtocolError))
 	}
-
-	var (
-		clientKeyField Bytes
-		receivedSig    FixedBytes32
-	)
-	if err = pkt.readFields(&clientKeyField, &receivedSig); err != nil {
-		return fmt.Errorf("read key response: %w", err)
-	}
-
-	clientPublicKey, err := parseX25519PublicKey(clientKeyField)
+	clientKeyField := Bytes(parsedKey.clientKey)
+	receivedSig := parsedKey.signature
+	clientPublicKey, err := parseX25519PublicKey(parsedKey.clientKey)
 	if err != nil {
 		return c.rejectLogin(genericReason(exceptionProtocolError))
 	}
@@ -749,13 +784,14 @@ func (c *serverConn) loginX25519(username string, uuid UUID, configuredProfile l
 
 	pkt, err = c.readLoginPacket()
 	if err != nil {
+		if handled, rejectErr := c.rejectLoginFrameError(err); handled {
+			return rejectErr
+		}
 		return fmt.Errorf("read options applied: %w", err)
 	}
-	if pkt.packetID != c.protocol.login.serverboundOptionsApplied {
-		return fmt.Errorf("bad options applied packet id: 0x%02x", pkt.packetID)
-	}
-	if len(pkt.data) != 0 {
-		return fmt.Errorf("bad options applied packet data length: %d", len(pkt.data))
+	_, result, extraOrID = decodeServerboundLoginPacket264(pkt)
+	if result != loginPacketDecodeOK || pkt.packetID != c.protocol.login.serverboundOptionsApplied {
+		return c.rejectServerboundLoginPacket264(pkt.packetID, result, extraOrID, loginStateApplyingEncryption264)
 	}
 
 	reader, err := newCryptoReaderWithKey(c.reader, keys.streamBToA, ivClientToServer)
@@ -775,19 +811,17 @@ func (c *serverConn) loginX25519(username string, uuid UUID, configuredProfile l
 		return fmt.Errorf("write login finished: %w", err)
 	}
 
+	// Login Finished is terminal; its outbound encoder is removed after it is
+	// written, so a bad or missing Login Acknowledged is a silent close (and a
+	// timeout must not try to send slow_login).
 	var loginAcknowledgedLength int
-	pkt, loginAcknowledgedLength, err = c.readLoginPacketWithLength()
+	pkt, loginAcknowledgedLength, err = readPacketWithLength(c.reader)
 	if err != nil {
 		return fmt.Errorf("read login acknowledged: %w", err)
 	}
-	if pkt.packetID == c.protocol.login.serverboundLoginStart {
-		return c.rejectLogin(genericReason(exceptionUnexpectedHello))
-	}
-	if pkt.packetID == c.protocol.login.serverboundKey {
-		return c.rejectLogin(genericReason(exceptionUnexpectedKey))
-	}
-	if err = validateLoginAcknowledgedPacket(pkt, c.protocol.login.serverboundLoginAcknowledged); err != nil {
-		return err
+	_, result, extraOrID = decodeServerboundLoginPacket264(pkt)
+	if result != loginPacketDecodeOK || pkt.packetID != c.protocol.login.serverboundLoginAcknowledged {
+		return c.rejectServerboundLoginPacket264(pkt.packetID, result, extraOrID, loginStateProtocolSwitching264)
 	}
 
 	if err = c.deadlines.extendHandshake(handshakeTimeout); err != nil {
@@ -795,6 +829,34 @@ func (c *serverConn) loginX25519(username string, uuid UUID, configuredProfile l
 	}
 
 	return c.startProxy(loginAcknowledgedLength)
+}
+
+// rejectServerboundLoginPacket264 answers a packet the 26.4 login codec or
+// state machine rejected with the same Login Disconnect vanilla sends. A nil
+// reply (protocol switching state) turns into the silent close vanilla's
+// removed outbound encoder produces.
+func (c *serverConn) rejectServerboundLoginPacket264(packetID int, result loginPacketDecodeResult, extraOrID int, state loginState264) error {
+	reason, send := loginPacketFailureReason(state, packetID, result, extraOrID)
+	if !send {
+		return fmt.Errorf("unexpected login packet: 0x%02x", packetID)
+	}
+	return c.rejectLogin(reason)
+}
+
+// rejectLoginFrameError answers a frame-level decode error in the login state
+// with the CorruptedFrameException text vanilla's listener sends. The login
+// listener still has its outbound Login encoder installed at this point.
+func (c *serverConn) rejectLoginFrameError(err error) (bool, error) {
+	var text string
+	switch {
+	case errors.Is(err, errFrameLengthZero):
+		text = "Internal Exception: io.netty.handler.codec.CorruptedFrameException: Frame length cannot be zero"
+	case errors.Is(err, errFrameLengthWide):
+		text = "Internal Exception: io.netty.handler.codec.CorruptedFrameException: length wider than 21-bit"
+	default:
+		return false, nil
+	}
+	return true, c.rejectLogin(genericReason(text))
 }
 
 // readLoginPacket reads one login packet and answers the login window the way

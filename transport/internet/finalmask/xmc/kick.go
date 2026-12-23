@@ -20,6 +20,10 @@ const (
 	disconnectAuthServersDown    = `{"translate":"multiplayer.disconnect.authservers_down"}`
 	disconnectNotWhitelisted     = `{"translate":"multiplayer.disconnect.not_whitelisted"}`
 	disconnectSlowLogin          = `{"translate":"multiplayer.disconnect.slow_login"}`
+	// ServerLoginPacketListenerImpl.disconnect() is also called for a
+	// serverbound custom query answer / cookie response that arrived while the
+	// server was not expecting one.
+	disconnectUnexpectedQueryResponse = `{"translate":"multiplayer.disconnect.unexpected_query_response"}`
 )
 
 // disconnect.genericReason is the one reason vanilla builds from the Java
@@ -35,6 +39,11 @@ const (
 	exceptionUnexpectedHello = "Internal Exception: java.lang.IllegalStateException: Unexpected hello packet"
 	exceptionUnexpectedKey   = "Internal Exception: java.lang.IllegalStateException: Unexpected key packet"
 	exceptionProtocolError   = "Internal Exception: java.lang.IllegalStateException: Protocol error"
+	// Added by the 26.4 connection-options flow: the server rejects the empty
+	// options_applied packet when it is not waiting for it, and rejects the
+	// login acknowledgement packet in the same way.
+	exceptionUnexpectedOptionsApplied    = "Internal Exception: java.lang.IllegalStateException: Unexpected acknowledgement packet"
+	exceptionUnexpectedLoginAcknowledged = "Internal Exception: java.lang.IllegalStateException: Unexpected login acknowledgement packet"
 )
 
 // genericReason is the Login Disconnect vanilla sends from

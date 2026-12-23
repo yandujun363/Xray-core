@@ -3,6 +3,7 @@ package xmc
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -76,12 +77,27 @@ func decodePacketBody(packetData []byte) (*mcPacket, error) {
 	}, nil
 }
 
+var (
+	// Sentinels for the two CorruptedFrameException texts Varint21FrameDecoder
+	// produces; the login listener forwards them to the client as a Login
+	// Disconnect.
+	errFrameLengthZero = errors.New("frame length cannot be zero")
+	errFrameLengthWide = errors.New("length wider than 21-bit")
+	errVarintTooLarge  = errors.New("read varint: too large")
+)
+
 func readFrame(r io.Reader, maxLength int) ([]byte, int, error) {
-	frameLength, prefixLength, err := readVarintWithLength(r)
+	frameLength, prefixLength, err := readFrameLengthWithLength(r)
 	if err != nil {
+		if errors.Is(err, errVarintTooLarge) {
+			return nil, 0, errFrameLengthWide
+		}
 		return nil, 0, fmt.Errorf("read packet length: %w", err)
 	}
-	if frameLength < 1 || int(frameLength) > maxLength {
+	if frameLength == 0 {
+		return nil, 0, errFrameLengthZero
+	}
+	if frameLength < 0 || int(frameLength) > maxLength {
 		return nil, 0, fmt.Errorf("read packet: bad length: %d", frameLength)
 	}
 
@@ -104,6 +120,19 @@ func (p *mcPacket) readFields(fields ...readField) error {
 	return nil
 }
 
+// readFieldsExact is readFields for packets where Minecraft's decoder rejects
+// trailing bytes instead of ignoring them. It returns how many bytes remain
+// after the named fields.
+func (p *mcPacket) readFieldsExact(fields ...readField) (int, error) {
+	r := bytes.NewReader(p.data)
+	for _, field := range fields {
+		if err := field.readFrom(r); err != nil {
+			return 0, fmt.Errorf("read packet field: %w", err)
+		}
+	}
+	return r.Len(), nil
+}
+
 type Varint int32
 
 const (
@@ -120,28 +149,36 @@ func (v *Varint) readFrom(r io.Reader) error {
 	return nil
 }
 
+// readVarintWithLength reads a Minecraft VarInt. Minecraft's VarInt.read
+// accepts non-canonical encodings (up to five bytes, with bits beyond 32
+// discarded), so parsing must not reject them: a probe that pads a VarInt is
+// accepted by a vanilla server.
 func readVarintWithLength(r io.Reader) (Varint, int, error) {
+	return readVarintWithMaxBytes(r, 5)
+}
+
+// readFrameLengthWithLength reads the outer frame's Packet Length. Minecraft's
+// Varint21FrameDecoder only buffers three bytes for this prefix and throws
+// when all three have the continuation bit set; inner VarInts (the compressed
+// frame's Data Length, packet ids, fields) use the five-byte reader above.
+func readFrameLengthWithLength(r io.Reader) (Varint, int, error) {
+	return readVarintWithMaxBytes(r, 3)
+}
+
+func readVarintWithMaxBytes(r io.Reader, maxBytes int) (Varint, int, error) {
 	var value int32
-	for index := 0; index < 5; index++ {
+	for index := 0; index < maxBytes; index++ {
 		currentByte, err := readByte(r)
 		if err != nil {
 			return 0, 0, fmt.Errorf("read varint: %w", err)
 		}
-		if index == 4 && currentByte&0xf0 != 0 {
-			return 0, 0, fmt.Errorf("read varint: too large")
-		}
 		value |= int32(currentByte&SEGMENT_BITS) << (7 * index)
 
 		if currentByte&CONTINUE_BIT == 0 {
-			parsed := Varint(value)
-			length := index + 1
-			if length != varintSize(parsed) {
-				return 0, 0, fmt.Errorf("read varint: non-canonical encoding")
-			}
-			return parsed, length, nil
+			return Varint(value), index + 1, nil
 		}
 	}
-	return 0, 0, fmt.Errorf("read varint: too large")
+	return 0, 0, errVarintTooLarge
 }
 
 func (v *Varint) writeTo(w io.Writer) error {
@@ -315,10 +352,9 @@ func (v *Boolean) readFrom(r io.Reader) error {
 	if err != nil {
 		return fmt.Errorf("read boolean: %w", err)
 	}
-	if b > 1 {
-		return fmt.Errorf("read boolean: invalid value: %d", b)
-	}
-	*v = b == 1
+	// Netty's readBoolean treats any non-zero byte as true; Minecraft's
+	// readBoolean() and writeBoolean() do not restrict the value to 0/1.
+	*v = b != 0
 	return nil
 }
 

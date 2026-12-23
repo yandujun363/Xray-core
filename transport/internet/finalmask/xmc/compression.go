@@ -42,7 +42,7 @@ func (c *compressionReader) Read(p []byte) (int, error) {
 }
 
 func (c *compressionReader) readFrame() error {
-	packetLength, _, err := readVarintWithLength(c.r)
+	packetLength, _, err := readFrameLengthWithLength(c.r)
 	if err != nil {
 		return fmt.Errorf("read compressed packet length: %w", err)
 	}

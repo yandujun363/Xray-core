@@ -239,9 +239,12 @@ func mustHex(t *testing.T, value string) []byte {
 	return decoded
 }
 
-// The vectors in this test were produced with JDK 27's XDH/HKDF/HMAC/KDF and
-// Apache Commons Codec's Base32 hex table, following the 26.4.1 client source
-// (SessionKeyExchange, SessionKeys, StreamCryptoUtils, ServerLoginPacketListenerImpl).
+// The Minecraft vectors (session HKDF, transcript, IV and auth digest) were
+// produced with JDK 27's XDH/HKDF/HMAC/KDF and Apache Commons Codec's Base32
+// hex table, following the 26.4.1 client source (SessionKeyExchange,
+// SessionKeys, StreamCryptoUtils, ServerLoginPacketListenerImpl). The
+// password-mode key pair vectors pin this mask's cached-master PBKDF2+HKDF
+// layout.
 func TestX25519CryptoVectors(t *testing.T) {
 	shared := make([]byte, 32)
 	for i := range shared {
@@ -309,11 +312,62 @@ func TestX25519CryptoVectors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("derive password login keys: %v", err)
 	}
-	if want := mustHex(t, "302a300506032b656e032100e27b77953ead5726ad1bc6bb1f7176a033436e51ecbbbd5a972ad965841c0523"); !bytes.Equal(derivedKeys.serverPublicDER, want) {
+	if want := mustHex(t, "302a300506032b656e032100b29f73a561f21ee4cc3632126b32f8e85b3206f78e90c3d5feefb80312b21674"); !bytes.Equal(derivedKeys.serverPublicDER, want) {
 		t.Errorf("server DER = %x, want %x", derivedKeys.serverPublicDER, want)
 	}
-	if want := mustHex(t, "302a300506032b656e0321005100947aadf3a3996cc5d24296ae0387bb8661a0aafa7a0785d3d5ddf5b5af1c"); !bytes.Equal(derivedKeys.clientPublicDER, want) {
+	if want := mustHex(t, "302a300506032b656e032100e6923f6925c16894c9d77fb874fd3de327e44c871973c216541f02d760a6de06"); !bytes.Equal(derivedKeys.clientPublicDER, want) {
 		t.Errorf("client DER = %x, want %x", derivedKeys.clientPublicDER, want)
+	}
+}
+
+func TestPasswordMasterKeyCache(t *testing.T) {
+	passwordMasterMu.Lock()
+	passwordMasterCache = make(map[[32]byte][]byte)
+	passwordMasterMu.Unlock()
+
+	const password = "correct-horse-battery-staple"
+	first, err := passwordMasterKey(password)
+	if err != nil {
+		t.Fatalf("password master key: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := derivePasswordLoginKeys(password, int64(i), 779); err != nil {
+			t.Fatalf("derive password login keys %d: %v", i, err)
+		}
+	}
+	second, err := passwordMasterKey(password)
+	if err != nil {
+		t.Fatalf("password master key again: %v", err)
+	}
+	if !bytes.Equal(first, second) {
+		t.Fatal("cached master key changed")
+	}
+	passwordMasterMu.Lock()
+	cached := len(passwordMasterCache)
+	passwordMasterMu.Unlock()
+	if cached != 1 {
+		t.Fatalf("password master cache has %d entries, want 1 (PBKDF2 must run once per password)", cached)
+	}
+
+	// The connection salt and protocol are still bound into the per-connection
+	// key pair derivation, so different connections never reuse a public key.
+	derivedA, err := derivePasswordLoginKeys(password, 1, 779)
+	if err != nil {
+		t.Fatal(err)
+	}
+	derivedB, err := derivePasswordLoginKeys(password, 2, 779)
+	if err != nil {
+		t.Fatal(err)
+	}
+	derivedC, err := derivePasswordLoginKeys(password, 1, 778)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(derivedA.serverPublicDER, derivedB.serverPublicDER) ||
+		bytes.Equal(derivedA.serverPublicDER, derivedC.serverPublicDER) ||
+		bytes.Equal(derivedA.clientPublicDER, derivedB.clientPublicDER) ||
+		bytes.Equal(derivedA.clientPublicDER, derivedC.clientPublicDER) {
+		t.Fatal("per-connection key pairs do not depend on protocol/salt")
 	}
 }
 

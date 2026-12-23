@@ -30,8 +30,9 @@ import (
 //     taking effect as soon as the packet is sent.
 //
 // The password mode keeps the vanilla wire layout and signature formula: both
-// X25519 key pairs are derived from the password plus the per-connection salt,
-// so the client and server each check the other's public key. The transcript
+// X25519 key pairs are derived from a cached PBKDF2 master key plus the
+// per-connection salt, so the client and server each check the other's public
+// key. The transcript
 // signature remains HMAC-SHA256(integrityKey(ECDH), transcript), which means
 // any peer that completes the ECDH can verify it exactly like vanilla. The
 // public keys are password verifiers, which is intentionally weaker than a
@@ -42,7 +43,7 @@ const (
 	passwordKDFIterations = 100000
 	passwordKDFKeyLength  = 32
 
-	passwordKeypairSaltLabel   = "xray.xmc.26.4.keypair.v1"
+	passwordMasterSaltLabel    = "xray.xmc.26.4.master.v1"
 	passwordKeypairServerLabel = "xray.xmc.26.4.keypair.server.v1"
 	passwordKeypairClientLabel = "xray.xmc.26.4.keypair.client.v1"
 
@@ -122,9 +123,10 @@ func hmacSHA256(key, first, second []byte) []byte {
 }
 
 // derivedPasswordKeys holds both X25519 key pairs of one password-mode
-// connection. Both sides derive both pairs from the password, protocol version
-// and salt: the server checks the client public key and the client checks the
-// server public key, while the signature stays the vanilla ECDH/HMAC one.
+// connection. Both sides derive both pairs from the password's master key,
+// protocol version and salt: the server checks the client public key and the
+// client checks the server public key, while the signature stays the vanilla
+// ECDH/HMAC one.
 type derivedPasswordKeys struct {
 	serverPrivate   *ecdh.PrivateKey
 	clientPrivate   *ecdh.PrivateKey
@@ -132,24 +134,50 @@ type derivedPasswordKeys struct {
 	clientPublicDER []byte
 }
 
-// derivePasswordLoginKeys derives the per-connection key pairs. PBKDF2 takes
-// the per-connection salt, so one password does not map to one fixed key, and
-// the two HKDF labels keep the server and client keys independent.
-func derivePasswordLoginKeys(password string, salt int64, protocolVersion int) (*derivedPasswordKeys, error) {
-	saltInput := make([]byte, 0, len(passwordKeypairSaltLabel)+4+8)
-	saltInput = append(saltInput, passwordKeypairSaltLabel...)
-	saltInput = binary.BigEndian.AppendUint32(saltInput, uint32(int32(protocolVersion)))
-	saltInput = binary.BigEndian.AppendUint64(saltInput, uint64(salt))
+var (
+	passwordMasterMu    sync.Mutex
+	passwordMasterCache = make(map[[32]byte][]byte)
+)
 
-	base, err := pbkdf2.Key(sha256.New, password, saltInput, passwordKDFIterations, passwordKDFKeyLength)
+// passwordMasterKey returns the PBKDF2-HMAC-SHA256 master key of a password.
+// The derivation costs 100k iterations, so the result is cached per password
+// for the lifetime of the process. Without the cache every unauthenticated
+// Login Start could force one full PBKDF2 run, turning a cheap probe into a
+// CPU amplification vector on the server.
+func passwordMasterKey(password string) ([]byte, error) {
+	key := sha256.Sum256([]byte(password))
+
+	passwordMasterMu.Lock()
+	defer passwordMasterMu.Unlock()
+	if master, ok := passwordMasterCache[key]; ok {
+		return master, nil
+	}
+	master, err := pbkdf2.Key(sha256.New, password, []byte(passwordMasterSaltLabel), passwordKDFIterations, passwordKDFKeyLength)
 	if err != nil {
 		return nil, fmt.Errorf("derive password key: %w", err)
 	}
-	serverSeed, err := hkdf.Expand(sha256.New, base, passwordKeypairServerLabel, 32)
+	passwordMasterCache[key] = master
+	return master, nil
+}
+
+// derivePasswordLoginKeys derives the per-connection key pairs from the cached
+// master key. The per-connection salt and protocol version are bound into the
+// HKDF info, so each connection still gets its own key pairs while PBKDF2 runs
+// only once per password rather than once per connection.
+func derivePasswordLoginKeys(password string, salt int64, protocolVersion int) (*derivedPasswordKeys, error) {
+	master, err := passwordMasterKey(password)
+	if err != nil {
+		return nil, err
+	}
+	connectionInfo := make([]byte, 0, 4+8)
+	connectionInfo = binary.BigEndian.AppendUint32(connectionInfo, uint32(int32(protocolVersion)))
+	connectionInfo = binary.BigEndian.AppendUint64(connectionInfo, uint64(salt))
+
+	serverSeed, err := hkdf.Expand(sha256.New, master, passwordKeypairServerLabel+string(connectionInfo), 32)
 	if err != nil {
 		return nil, fmt.Errorf("derive server password key: %w", err)
 	}
-	clientSeed, err := hkdf.Expand(sha256.New, base, passwordKeypairClientLabel, 32)
+	clientSeed, err := hkdf.Expand(sha256.New, master, passwordKeypairClientLabel+string(connectionInfo), 32)
 	if err != nil {
 		return nil, fmt.Errorf("derive client password key: %w", err)
 	}
