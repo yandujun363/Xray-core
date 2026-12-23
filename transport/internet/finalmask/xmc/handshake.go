@@ -212,3 +212,37 @@ func validateHandshakeHost(host string, maxChars int) error {
 	}
 	return nil
 }
+
+// allowedConnectionIDs mirrors vanilla's allowed-connection-ids property: the
+// configured string is split on commas, entries are trimmed and empty entries
+// are ignored, and an exact match is required. An empty configuration string
+// disables the check; a non-empty string with no usable entries still enables
+// it and therefore rejects every connection, as vanilla does.
+type allowedConnectionIDs struct {
+	enabled bool
+	ids     map[string]struct{}
+}
+
+func parseAllowedConnectionIDs(value string) allowedConnectionIDs {
+	allowed := allowedConnectionIDs{enabled: value != ""}
+	if !allowed.enabled {
+		return allowed
+	}
+	allowed.ids = make(map[string]struct{})
+	for _, entry := range strings.Split(value, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		allowed.ids[entry] = struct{}{}
+	}
+	return allowed
+}
+
+func (a allowedConnectionIDs) allows(id string) bool {
+	if !a.enabled {
+		return true
+	}
+	_, ok := a.ids[id]
+	return ok
+}

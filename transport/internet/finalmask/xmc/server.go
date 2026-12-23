@@ -69,6 +69,9 @@ type serverConn struct {
 	// handshakeHost is the parsed ClientIntentionPacket host (host plus query
 	// properties such as _id and _o) once the handshake packet was accepted.
 	handshakeHost intentionHost
+	// allowedConnectionIDs is vanilla's allowed-connection-ids check for the
+	// 26.4+ handshake _id property.
+	allowedConnectionIDs allowedConnectionIDs
 
 	handshakeLock sync.Mutex
 	lifecycleMu   sync.Mutex
@@ -147,6 +150,16 @@ func (c *serverConn) handshake() error {
 	}
 	if c.protocol.loginX25519 {
 		c.handshakeHost = parseIntentionHost(string(serverAddress))
+		if c.allowedConnectionIDs.enabled {
+			properties, queryErr := c.handshakeHost.properties()
+			if queryErr != nil {
+				return fmt.Errorf("read handshake host query: %w", queryErr)
+			}
+			id, _ := properties.get(handshakeKeyID)
+			if !c.allowedConnectionIDs.allows(id) {
+				return fmt.Errorf("connection id not allowed")
+			}
+		}
 	} else {
 		c.handshakeHost = intentionHost{host: string(serverAddress)}
 	}
@@ -1053,7 +1066,7 @@ func (c *serverConn) SetWriteDeadline(t time.Time) error {
 	return c.deadlines.setWriteDeadline(t)
 }
 
-func wrapConnServer(ctx context.Context, c net.Conn, protocol protocolVersion, profiles []loginProfile, password string, rsaPrivateKeyDER []byte, rsaPublicKey []byte, paddingSchedule []paddingTurn, yggdrasil *yggdrasilVerifier, yggdrasilAllow map[UUID]string, dataChannel, paddingChannel string) (*serverConn, error) {
+func wrapConnServer(ctx context.Context, c net.Conn, protocol protocolVersion, profiles []loginProfile, password string, rsaPrivateKeyDER []byte, rsaPublicKey []byte, paddingSchedule []paddingTurn, yggdrasil *yggdrasilVerifier, yggdrasilAllow map[UUID]string, allowedConnectionIDs string, dataChannel, paddingChannel string) (*serverConn, error) {
 	if len(profiles) == 0 && yggdrasil == nil {
 		return nil, fmt.Errorf("empty profiles")
 	}
@@ -1074,24 +1087,25 @@ func wrapConnServer(ctx context.Context, c net.Conn, protocol protocolVersion, p
 
 	connCtx, cancel := context.WithCancel(ctx)
 	s := &serverConn{
-		reader:          bufio.NewReader(c),
-		writer:          c,
-		c:               c,
-		state:           serverStateHandshake,
-		protocol:        protocol,
-		profiles:        profiles,
-		password:        password,
-		rsaPrivateKey:   rsaPrivateKey,
-		rsaPublicKey:    rsaPublicKey,
-		dataChannel:     dataChannel,
-		paddingChannel:  paddingChannel,
-		yggdrasil:       yggdrasil,
-		yggdrasilAllow:  yggdrasilAllow,
-		paddingSchedule: paddingSchedule,
-		deadlines:       newConnectionDeadlines(c),
-		ctx:             connCtx,
-		cancel:          cancel,
-		done:            make(chan struct{}),
+		reader:               bufio.NewReader(c),
+		writer:               c,
+		c:                    c,
+		state:                serverStateHandshake,
+		protocol:             protocol,
+		allowedConnectionIDs: parseAllowedConnectionIDs(allowedConnectionIDs),
+		profiles:             profiles,
+		password:             password,
+		rsaPrivateKey:        rsaPrivateKey,
+		rsaPublicKey:         rsaPublicKey,
+		dataChannel:          dataChannel,
+		paddingChannel:       paddingChannel,
+		yggdrasil:            yggdrasil,
+		yggdrasilAllow:       yggdrasilAllow,
+		paddingSchedule:      paddingSchedule,
+		deadlines:            newConnectionDeadlines(c),
+		ctx:                  connCtx,
+		cancel:               cancel,
+		done:                 make(chan struct{}),
 	}
 
 	return s, nil

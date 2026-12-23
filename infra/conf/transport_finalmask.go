@@ -993,6 +993,10 @@ type XMC struct {
 	// protocol version is rejected the way a vanilla server rejects it. Zero
 	// selects the newest version.
 	ProtocolVersion uint32 `json:"protocolVersion,omitempty"`
+	// Comma-separated connection ids accepted through the 26.4+ handshake
+	// _id property, like vanilla's allowed-connection-ids. Empty disables the
+	// check; a non-empty value requires an exact match. Server side only.
+	AllowedConnectionIds string `json:"allowedConnectionIds,omitempty"`
 }
 
 type XMCPaddingTurn struct {
@@ -1101,11 +1105,12 @@ func (c *XMC) Build() (proto.Message, error) {
 		return nil, fmt.Errorf("minecraft protocolVersion: %w", err)
 	}
 	config := &xmc.Config{
-		Hostname:        c.Hostname,
-		NoPadding:       noPadding,
-		DataChannel:     c.DataChannel,
-		PaddingChannel:  c.PaddingChannel,
-		ProtocolVersion: c.ProtocolVersion,
+		Hostname:             c.Hostname,
+		NoPadding:            noPadding,
+		DataChannel:          c.DataChannel,
+		PaddingChannel:       c.PaddingChannel,
+		ProtocolVersion:      c.ProtocolVersion,
+		AllowedConnectionIds: c.AllowedConnectionIds,
 	}
 	dataChannel, paddingChannel, channelErr := config.ChannelIDs()
 	if channelErr != nil {

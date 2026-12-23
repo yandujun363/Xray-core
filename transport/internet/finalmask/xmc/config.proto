@@ -86,6 +86,10 @@ message Config {
     // the same Login Disconnect a vanilla server sends. Zero selects the newest
     // row.
     uint32 protocol_version = 17;
+    // Comma-separated connection ids accepted through the 26.4+ handshake
+    // _id property, like vanilla's allowed-connection-ids. Empty disables the
+    // check; a non-empty list requires an exact match. Server side only.
+    string allowed_connection_ids = 18;
 }
 
 message Padding {

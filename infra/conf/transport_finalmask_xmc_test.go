@@ -342,6 +342,20 @@ func TestXMCBuildProtocolVersion(t *testing.T) {
 	}
 }
 
+func TestXMCBuildAllowedConnectionIds(t *testing.T) {
+	built, err := (&XMC{
+		Password:             "test-password",
+		Profiles:             xmcTestProfiles(),
+		AllowedConnectionIds: "allowed-a, allowed-b",
+	}).Build()
+	if err != nil {
+		t.Fatalf("build XMC config: %v", err)
+	}
+	if got := built.(*xmc.Config).AllowedConnectionIds; got != "allowed-a, allowed-b" {
+		t.Fatalf("allowed connection ids = %q", got)
+	}
+}
+
 // TestXMCBuildYggdrasilAllowList checks the whitelist's config shape: the UUID
 // is normalized (hyphens optional, case-insensitive), duplicates collapse, and
 // an entry that is not a UUID fails the build instead of a login later.

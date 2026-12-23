@@ -82,6 +82,11 @@ func runTestLogin(t *testing.T, protocol protocolVersion, serverPassword, client
 
 func runTestLoginWithHost(t *testing.T, protocol protocolVersion, serverPassword, clientPassword, hostname string) (clientErr, serverErr error, recorded []byte) {
 	t.Helper()
+	return runTestLoginWithOptions(t, protocol, serverPassword, clientPassword, hostname, "")
+}
+
+func runTestLoginWithOptions(t *testing.T, protocol protocolVersion, serverPassword, clientPassword, hostname, allowedConnectionIDs string) (clientErr, serverErr error, recorded []byte) {
+	t.Helper()
 	profile := testLoginProfile()
 	var (
 		privateDER []byte
@@ -105,6 +110,7 @@ func runTestLoginWithHost(t *testing.T, protocol protocolVersion, serverPassword
 		nil,
 		nil,
 		nil,
+		allowedConnectionIDs,
 		DefaultDataChannel,
 		DefaultPaddingChannel,
 	)
@@ -388,6 +394,7 @@ func TestServerRejectsWrongClientKeyWithVanillaReason(t *testing.T) {
 				nil,
 				nil,
 				nil,
+				"",
 				DefaultDataChannel,
 				DefaultPaddingChannel,
 			)
@@ -922,6 +929,7 @@ func TestYggdrasilLogin26_4(t *testing.T) {
 				nil,
 				verifier,
 				nil,
+				"",
 				DefaultDataChannel,
 				DefaultPaddingChannel,
 			)

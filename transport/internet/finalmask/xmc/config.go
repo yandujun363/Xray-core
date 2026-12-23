@@ -162,7 +162,7 @@ func (c *Config) WrapConnServer(ctx context.Context, conn net.Conn) (net.Conn, e
 		return nil, fmt.Errorf("minecraft finalmask: %w", err)
 	}
 
-	cc, err := wrapConnServer(ctx, conn, protocol, profiles, c.Password, c.RsaPrivateKey, c.RsaPublicKey, paddingSchedule, verifier, yggdrasilAllow, dataChannel, paddingChannel)
+	cc, err := wrapConnServer(ctx, conn, protocol, profiles, c.Password, c.RsaPrivateKey, c.RsaPublicKey, paddingSchedule, verifier, yggdrasilAllow, c.AllowedConnectionIds, dataChannel, paddingChannel)
 	if err != nil {
 		return nil, fmt.Errorf("minecraft finalmask: %w", err)
 	}

@@ -201,6 +201,7 @@ func TestServerStoresParsedHandshakeHost(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		"",
 		DefaultDataChannel,
 		DefaultPaddingChannel,
 	)
@@ -243,5 +244,76 @@ func TestServerStoresParsedHandshakeHost(t *testing.T) {
 		if got, ok := properties.get(key); !ok || got != want {
 			t.Errorf("stored property %q = %q (present=%v), want %q", key, got, ok, want)
 		}
+	}
+}
+
+func TestAllowedConnectionIDs(t *testing.T) {
+	disabled := parseAllowedConnectionIDs("")
+	if disabled.enabled || !disabled.allows("") || !disabled.allows("anything") {
+		t.Fatal("empty allowed-connection-ids must allow every id")
+	}
+
+	allowed := parseAllowedConnectionIDs("allowed-a, allowed-b ,, ")
+	if !allowed.enabled {
+		t.Fatal("configured allowed-connection-ids was treated as disabled")
+	}
+	for _, id := range []string{"allowed-a", "allowed-b"} {
+		if !allowed.allows(id) {
+			t.Errorf("id %q should be allowed", id)
+		}
+	}
+	for _, id := range []string{"", "ALLOWED-A", "allowed-a ", "other"} {
+		if allowed.allows(id) {
+			t.Errorf("id %q should be rejected", id)
+		}
+	}
+
+	// Vanilla checks whether the raw property string is empty; a non-empty
+	// string that contains no usable entries therefore rejects everything.
+	emptyList := parseAllowedConnectionIDs(" , , ")
+	if !emptyList.enabled || emptyList.allows("") || emptyList.allows("anything") {
+		t.Fatal("non-empty allowed-connection-ids with only empty entries must reject every id")
+	}
+}
+
+func TestAllowedConnectionIDsHandshake(t *testing.T) {
+	const password = "correct-horse-battery-staple"
+	for _, number := range []Varint{778, 779} {
+		protocol, _ := protocolVersionByNumber(number)
+		t.Run(protocol.name, func(t *testing.T) {
+			clientErr, serverErr, _ := runTestLoginWithOptions(
+				t, protocol, password, password, "allowed-b@example.com?x=1", "allowed-a, allowed-b",
+			)
+			if clientErr != nil || serverErr != nil {
+				t.Fatalf("allowed id login failed: client=%v server=%v", clientErr, serverErr)
+			}
+
+			for name, hostname := range map[string]string{
+				"wrong_id": "other@example.com",
+				"missing":  "example.com",
+			} {
+				t.Run(name, func(t *testing.T) {
+					clientErr, serverErr, _ := runTestLoginWithOptions(
+						t, protocol, password, password, hostname, "allowed-a, allowed-b",
+					)
+					if serverErr == nil || !strings.Contains(serverErr.Error(), "connection id not allowed") {
+						t.Fatalf("server error = %v, want connection id not allowed", serverErr)
+					}
+					if clientErr == nil {
+						t.Fatal("client login unexpectedly succeeded")
+					}
+				})
+			}
+		})
+	}
+
+	// 26.3 has no allowed-connection-ids property and no query property
+	// parsing, so the setting is ignored there.
+	legacy, _ := protocolVersionByNumber(777)
+	clientErr, serverErr, _ := runTestLoginWithOptions(
+		t, legacy, password, password, "legacy.example", "allowed-a",
+	)
+	if clientErr != nil || serverErr != nil {
+		t.Fatalf("26.3 login should ignore allowed-connection-ids: client=%v server=%v", clientErr, serverErr)
 	}
 }
