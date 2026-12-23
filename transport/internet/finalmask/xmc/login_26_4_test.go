@@ -77,6 +77,11 @@ func (c *recordingConn) bytes() []byte {
 
 func runTestLogin(t *testing.T, protocol protocolVersion, serverPassword, clientPassword string) (clientErr, serverErr error, recorded []byte) {
 	t.Helper()
+	return runTestLoginWithHost(t, protocol, serverPassword, clientPassword, "mc.example")
+}
+
+func runTestLoginWithHost(t *testing.T, protocol protocolVersion, serverPassword, clientPassword, hostname string) (clientErr, serverErr error, recorded []byte) {
+	t.Helper()
 	profile := testLoginProfile()
 	var (
 		privateDER []byte
@@ -115,7 +120,7 @@ func runTestLogin(t *testing.T, protocol protocolVersion, serverPassword, client
 		[]loginProfile{profile},
 		clientPassword,
 		publicDER,
-		"mc.example",
+		hostname,
 		nil,
 		nil,
 		DefaultDataChannel,
@@ -175,6 +180,9 @@ func TestProtocolTable26_4(t *testing.T) {
 		t.Fatalf("26.3 options packet ids = %d/%d, want zero values",
 			old.login.serverboundOptionsApplied, old.login.clientboundApplyOptions)
 	}
+	if old.handshakeHostMaxLength != 255 {
+		t.Fatalf("26.3 handshake host limit = %d, want 255", old.handshakeHostMaxLength)
+	}
 
 	for _, number := range []Varint{778, 779} {
 		version, ok := protocolVersionByNumber(number)
@@ -199,6 +207,9 @@ func TestProtocolTable26_4(t *testing.T) {
 		}
 		if version.configuration != configurationPacketIDs121 {
 			t.Fatalf("protocol %d configuration ids changed: %+v", number, version.configuration)
+		}
+		if version.handshakeHostMaxLength != 1024 {
+			t.Fatalf("protocol %d handshake host limit = %d, want 1024", number, version.handshakeHostMaxLength)
 		}
 	}
 

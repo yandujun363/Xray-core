@@ -112,11 +112,11 @@ func (c *clientConn) handshake() error {
 
 	var (
 		protocolNumber Varint        = c.protocol.number
-		serverAddress  String        = String(c.hostname)
 		serverPort     UnsignedShort = UnsignedShort(25565)
 		nextState      Varint        = Varint(2)
 	)
 
+	hostname := c.hostname
 	host, portString, err := net.SplitHostPort(c.c.RemoteAddr().String())
 	if err == nil {
 		port, err := strconv.Atoi(portString)
@@ -124,10 +124,15 @@ func (c *clientConn) handshake() error {
 			serverPort = UnsignedShort(port)
 		}
 
-		if serverAddress == "" {
-			serverAddress = String(host)
+		if hostname == "" {
+			hostname = host
 		}
 	}
+	formattedHost, err := formatClientHandshakeHost(hostname, c.protocol)
+	if err != nil {
+		return fmt.Errorf("handshake host: %w", err)
+	}
+	serverAddress := String(formattedHost)
 
 	err = writePacket(c.writer, handshakeServerboundIntention, &protocolNumber, &serverAddress, &serverPort, &nextState)
 	if err != nil {

@@ -66,6 +66,9 @@ type serverConn struct {
 	// protocol is the row selected from the client's handshake. Both ends have
 	// to use the same ids, and the client is the side that names the version.
 	protocol protocolVersion
+	// handshakeHost is the parsed ClientIntentionPacket host (host plus query
+	// properties such as _id and _o) once the handshake packet was accepted.
+	handshakeHost intentionHost
 
 	handshakeLock sync.Mutex
 	lifecycleMu   sync.Mutex
@@ -138,6 +141,14 @@ func (c *serverConn) handshake() error {
 	err = pkt.readFields(&protocolNumber, &serverAddress, &serverPort, &nextState)
 	if err != nil {
 		return fmt.Errorf("read handshake packet: %w", err)
+	}
+	if err = validateHandshakeHost(string(serverAddress), c.protocol.handshakeHostMaxLength); err != nil {
+		return fmt.Errorf("read handshake packet: %w", err)
+	}
+	if c.protocol.loginX25519 {
+		c.handshakeHost = parseIntentionHost(string(serverAddress))
+	} else {
+		c.handshakeHost = intentionHost{host: string(serverAddress)}
 	}
 
 	switch nextState {

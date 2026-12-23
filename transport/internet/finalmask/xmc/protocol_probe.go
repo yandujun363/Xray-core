@@ -74,10 +74,14 @@ func probeProtocolVersion(ctx context.Context, dest *xnet.Destination, hostname 
 		return 0, "", fmt.Errorf("status probe: set deadline: %w", err)
 	}
 
-	address := String(hostname)
-	if address == "" {
-		address = String(dest.Address.String())
+	if hostname == "" {
+		hostname = dest.Address.String()
 	}
+	formattedHost, err := formatClientHandshakeHost(hostname, latestProtocolVersion)
+	if err != nil {
+		return 0, "", fmt.Errorf("status probe: handshake host: %w", err)
+	}
+	address := String(formattedHost)
 	var (
 		protocolNumber Varint        = latestProtocolVersion.number
 		port           UnsignedShort = UnsignedShort(dest.Port.Value())

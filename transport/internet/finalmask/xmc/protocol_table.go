@@ -112,6 +112,10 @@ type protocolVersion struct {
 	// Login Finished appends the options byte after the session id. Older rows
 	// keep the RSA exchange and the packet names above.
 	loginX25519 bool
+
+	// handshakeHostMaxLength is the ClientIntentionPacket host string limit:
+	// 255 before 26.4 and 1024 from 26.4 (778) on, matching stringUtf8().
+	handshakeHostMaxLength int
 }
 
 // The login and configuration ids that 767..777 share. 26.2 added the session
@@ -178,19 +182,19 @@ var (
 // 1.21.3, 1.21.7 is 772 like 1.21.8, 1.21.10 is 773 like 1.21.9, and 26.1.1 /
 // 26.1.2 are 775 like 26.1).
 var protocolVersions = []protocolVersion{
-	{number: 767, name: "1.21.1", login: loginPacketIDs121, configuration: configurationPacketIDs121},
-	{number: 768, name: "1.21.3", login: loginPacketIDs121, configuration: configurationPacketIDs121},
-	{number: 769, name: "1.21.4", login: loginPacketIDs121, configuration: configurationPacketIDs121},
-	{number: 770, name: "1.21.5", login: loginPacketIDs121, configuration: configurationPacketIDs121},
-	{number: 771, name: "1.21.6", login: loginPacketIDs121, configuration: configurationPacketIDs121},
-	{number: 772, name: "1.21.8", login: loginPacketIDs121, configuration: configurationPacketIDs121},
-	{number: 773, name: "1.21.9", login: loginPacketIDs121, configuration: configurationPacketIDs121},
-	{number: 774, name: "1.21.11", login: loginPacketIDs121, configuration: configurationPacketIDs121},
-	{number: 775, name: "26.1", login: loginPacketIDs121, configuration: configurationPacketIDs121},
-	{number: 776, name: "26.2", login: loginPacketIDs121, configuration: configurationPacketIDs121, loginFinishedSessionID: true},
-	{number: 777, name: "26.3", login: loginPacketIDs121, configuration: configurationPacketIDs121, loginFinishedSessionID: true},
-	{number: 778, name: "26.4", login: loginPacketIDs264, configuration: configurationPacketIDs121, loginFinishedSessionID: true, loginX25519: true},
-	{number: 779, name: "26.4.1", login: loginPacketIDs264, configuration: configurationPacketIDs121, loginFinishedSessionID: true, loginX25519: true},
+	{number: 767, name: "1.21.1", login: loginPacketIDs121, configuration: configurationPacketIDs121, handshakeHostMaxLength: 255},
+	{number: 768, name: "1.21.3", login: loginPacketIDs121, configuration: configurationPacketIDs121, handshakeHostMaxLength: 255},
+	{number: 769, name: "1.21.4", login: loginPacketIDs121, configuration: configurationPacketIDs121, handshakeHostMaxLength: 255},
+	{number: 770, name: "1.21.5", login: loginPacketIDs121, configuration: configurationPacketIDs121, handshakeHostMaxLength: 255},
+	{number: 771, name: "1.21.6", login: loginPacketIDs121, configuration: configurationPacketIDs121, handshakeHostMaxLength: 255},
+	{number: 772, name: "1.21.8", login: loginPacketIDs121, configuration: configurationPacketIDs121, handshakeHostMaxLength: 255},
+	{number: 773, name: "1.21.9", login: loginPacketIDs121, configuration: configurationPacketIDs121, handshakeHostMaxLength: 255},
+	{number: 774, name: "1.21.11", login: loginPacketIDs121, configuration: configurationPacketIDs121, handshakeHostMaxLength: 255},
+	{number: 775, name: "26.1", login: loginPacketIDs121, configuration: configurationPacketIDs121, handshakeHostMaxLength: 255},
+	{number: 776, name: "26.2", login: loginPacketIDs121, configuration: configurationPacketIDs121, loginFinishedSessionID: true, handshakeHostMaxLength: 255},
+	{number: 777, name: "26.3", login: loginPacketIDs121, configuration: configurationPacketIDs121, loginFinishedSessionID: true, handshakeHostMaxLength: 255},
+	{number: 778, name: "26.4", login: loginPacketIDs264, configuration: configurationPacketIDs121, loginFinishedSessionID: true, loginX25519: true, handshakeHostMaxLength: 1024},
+	{number: 779, name: "26.4.1", login: loginPacketIDs264, configuration: configurationPacketIDs121, loginFinishedSessionID: true, loginX25519: true, handshakeHostMaxLength: 1024},
 }
 
 // latestProtocolVersion is the newest row. It is what the client advertises

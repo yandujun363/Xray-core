@@ -394,6 +394,3 @@ func signaturesEqual(a, b []byte) bool {
 func connectionOptions(flags Byte) (encryption, compression bool) {
 	return flags&connectionOptionEncryption != 0, flags&connectionOptionCompression != 0
 }
-
-// parseServerName reads the 20-character serverId of ClientboundKeyPacket the
-// way vanilla's stringUtf8(20) does (counting UTF-16 code units).
