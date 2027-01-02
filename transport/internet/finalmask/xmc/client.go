@@ -510,8 +510,9 @@ func (c *clientConn) Close() error {
 		close(c.done)
 	})
 	if packet != nil {
-		// Write returns once data is queued for the next tick, so a graceful
-		// close has to flush the last tick instead of dropping it.
+		// Client writes go out immediately; Flush is a no-op for them and is
+		// kept here so both roles follow the same shutdown path. Stop ends the
+		// per-tick padding loop.
 		_ = c.c.SetWriteDeadline(time.Now().Add(time.Second))
 		_ = packet.Flush()
 		packet.Stop()

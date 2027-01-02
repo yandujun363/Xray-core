@@ -14,13 +14,14 @@ const (
 	maxPacketData   = 24 * 1024
 	keepAlivePeriod = 15 * time.Second
 
-	// tickInterval is one Minecraft game tick. After the handshake the proxy
-	// stream is emitted in one batch per tick so that the connection keeps the
-	// 20 Hz shape of a real client instead of turning into a bulk TCP stream.
+	// tickInterval is one Minecraft game tick. XMC tunnels stay in the
+	// configuration state, but the mask imitates the Play traffic shape: the
+	// server role emits its clientbound stream in one batch per tick, while the
+	// client role flushes every serverbound write at once.
 	tickInterval = 50 * time.Millisecond
-	// maxQueuedData bounds proxy data waiting for the next tick. Write blocks
-	// once the queue is full, so a slow peer pushes back to the proxy instead
-	// of growing memory without bound.
+	// maxQueuedData bounds server proxy data waiting for the next tick. Write
+	// blocks once the queue is full, so a slow peer pushes back to the proxy
+	// instead of growing memory without bound.
 	maxQueuedData = 4 * 1024 * 1024
 	// tickPaddingSize keeps every tick non-empty in both directions, like the
 	// small per-tick packets a real client and server keep sending while idle.
@@ -31,11 +32,20 @@ const (
 // custom payload packets. The configuration state provides bidirectional
 // payload packets and keep-alives without requiring version-specific world data.
 //
-// Proxy writes are queued and flushed once per game tick (50 ms). Each tick
-// always emits at least one small padding frame, so an idle connection keeps
-// the same 20 Hz cadence as a real client. Data that does not fit in one
-// payload is split over several payloads in the same tick, which keeps the
-// per-tick burst shape without an artificial bandwidth cap.
+// The two directions have different Play-state shapes, and the mask imitates
+// Play even though XMC never leaves the configuration state:
+//
+//   - Server to client (the mask acting as the server): vanilla suspends
+//     flushing for a tick and resumes it at the tick boundary, so proxy writes
+//     are queued and flushed once per game tick (50 ms).
+//   - Client to server (the mask acting as the client): vanilla writes and
+//     flushes every packet immediately and never suspends flushing, so proxy
+//     writes go out at once.
+//
+// Each tick still emits one small padding frame in both directions, so an idle
+// connection keeps the same 20 Hz cadence as a real client or server. Data that
+// does not fit in one payload is split over several payloads in the same batch,
+// which keeps the per-tick burst shape without an artificial bandwidth cap.
 type tickStream struct {
 	reader   io.Reader
 	writer   io.Writer
@@ -126,7 +136,9 @@ func (s *tickStream) flushTick() error {
 }
 
 // Flush writes queued proxy data immediately instead of waiting for the next
-// tick. Close uses it so the last bytes are not dropped after Write returned.
+// tick. It matters on the server side only: client writes are already
+// immediate. Close uses it so the last server bytes are not dropped after
+// Write returned.
 func (s *tickStream) Flush() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -248,9 +260,25 @@ func (s *tickStream) Read(p []byte) (int, error) {
 	}
 }
 
+// Write sends proxy bytes. The client role matches a vanilla client and writes
+// them immediately; the server role queues them for the next tick.
 func (s *tickStream) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
+	}
+
+	if s.isClient {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+
+		var batch bytes.Buffer
+		if err := s.writeDataPackets(&batch, p); err != nil {
+			return 0, err
+		}
+		if _, err := s.writer.Write(batch.Bytes()); err != nil {
+			return 0, fmt.Errorf("write minecraft client data: %w", err)
+		}
+		return len(p), nil
 	}
 
 	s.queueMu.Lock()
